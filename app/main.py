@@ -1,7 +1,9 @@
 import argparse
+import inspect
 import json
 import os
 import sys
+from collections.abc import Callable
 
 from openai import OpenAI
 
@@ -13,6 +15,16 @@ def Read(file_path: str) -> str:
     """Read file contents from disk (implements the Read tool locally)."""
     with open(file_path, encoding="utf-8", errors="replace") as f:
         return f.read()
+
+
+def Write(file_path: str, content: str) -> str:
+    """Write content to disk (implements the Write tool locally)."""
+    directory = os.path.dirname(os.path.abspath(file_path))
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    with open(file_path, "w", encoding="utf-8", newline="") as f:
+        f.write(content)
+    return f"Successfully wrote {len(content)} characters to {file_path!r}."
 
 
 def assistant_message_to_dict(message) -> dict:
@@ -34,34 +46,67 @@ def assistant_message_to_dict(message) -> dict:
     return d
 
 
+tool_call_map: dict[str, Callable[..., str]] = {
+    "read": Read,
+    "write": Write,
+}
+
+
+def _invoke_tool_from_map(name: str, args: dict) -> str:
+    """Resolve ``name`` via ``tool_call_map``, bind JSON args to the target callable, return tool text."""
+    fn = tool_call_map.get(name)
+    if fn is None:
+        msg = f"Unknown tool: {name!r}"
+        print(msg, file=sys.stderr)
+        return msg
+    sig = inspect.signature(fn)
+    kwargs = {}
+    for pname in sig.parameters:
+        if pname not in args:
+            msg = f"{fn.__name__} tool call missing argument {pname!r}"
+            print(msg, file=sys.stderr)
+            return msg
+        val = args[pname]
+        if pname == "file_path" and not val:
+            msg = f"{fn.__name__} tool call missing or empty file_path"
+            print(msg, file=sys.stderr)
+            return msg
+        if pname == "content":
+            if val is None:
+                msg = f"{fn.__name__} tool call missing content"
+                print(msg, file=sys.stderr)
+                return msg
+            if not isinstance(val, str):
+                val = str(val)
+        kwargs[pname] = val
+    try:
+        return fn(**kwargs)
+    except OSError as e:
+        path = kwargs.get("file_path", "")
+        msg = f"{fn.__name__}({path!r}) failed: {e}"
+        print(msg, file=sys.stderr)
+        return msg
+
+
 def tool_result_messages(message) -> list[dict]:
-    """One tool message per tool_call (Read executes locally; unknown tools get an error string)."""
+    """One tool message per tool_call; execution is driven by ``tool_call_map``."""
     out: list[dict] = []
     for call in getattr(message, "tool_calls", None) or []:
         fn_obj = getattr(call, "function", None)
         name = (getattr(fn_obj, "name", None) or "").casefold()
         call_id = getattr(call, "id", None) or ""
         raw_args = getattr(fn_obj, "arguments", None) or "{}"
-        if name == "read":
-            try:
-                args = json.loads(raw_args)
-            except json.JSONDecodeError:
-                content = f"Invalid tool arguments JSON: {raw_args!r}"
+        try:
+            args = json.loads(raw_args)
+        except json.JSONDecodeError:
+            content = f"Invalid tool arguments JSON: {raw_args!r}"
+            print(content, file=sys.stderr)
+        else:
+            if not isinstance(args, dict):
+                content = f"Tool arguments must be a JSON object, got {type(args).__name__}"
                 print(content, file=sys.stderr)
             else:
-                path = args.get("file_path")
-                if not path:
-                    content = "Read tool call missing file_path"
-                    print(content, file=sys.stderr)
-                else:
-                    try:
-                        content = Read(path)
-                    except OSError as e:
-                        content = f"Read({path!r}) failed: {e}"
-                        print(content, file=sys.stderr)
-        else:
-            content = f"Unknown tool: {name!r}"
-            print(content, file=sys.stderr)
+                content = _invoke_tool_from_map(name, args)
         out.append({"role": "tool", "tool_call_id": call_id, "content": content})
     return out
 
@@ -91,6 +136,27 @@ def main():
                         }
                     },
                     "required": ["file_path"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "Write",
+                "description": "Write content to a file",
+                "parameters": {
+                    "type": "object",
+                    "required": ["file_path", "content"],
+                    "properties": {
+                        "file_path": {
+                            "type": "string",
+                            "description": "The path of the file to write to",
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "The content to write to the file",
+                        },
+                    },
                 },
             },
         },
