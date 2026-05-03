@@ -1,3 +1,12 @@
+"""
+Minimal Claude Code–style agent: OpenAI-compatible chat + tool loop via OpenRouter.
+
+The model may call Read, Write, or Bash; each call is executed locally and the
+result is sent back until the assistant responds without tool calls.
+"""
+
+from __future__ import annotations
+
 import argparse
 import inspect
 import json
@@ -9,17 +18,18 @@ from collections.abc import Callable
 from openai import OpenAI
 
 API_KEY = os.getenv("OPENROUTER_API_KEY")
-BASE_URL = os.getenv("OPENROUTER_BASE_URL", default="https://openrouter.ai/api/v1")
+BASE_URL = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+DEFAULT_MODEL = "anthropic/claude-haiku-4.5"
 
 
 def Read(file_path: str) -> str:
-    """Read file contents from disk (implements the Read tool locally)."""
+    """Read a UTF-8 file from disk (Read tool)."""
     with open(file_path, encoding="utf-8", errors="replace") as f:
         return f.read()
 
 
 def Write(file_path: str, content: str) -> str:
-    """Write content to disk (implements the Write tool locally)."""
+    """Write UTF-8 text to a path, creating parent directories as needed (Write tool)."""
     directory = os.path.dirname(os.path.abspath(file_path))
     if directory:
         os.makedirs(directory, exist_ok=True)
@@ -29,39 +39,45 @@ def Write(file_path: str, content: str) -> str:
 
 
 def Bash(command: str) -> str:
-    """Run a shell command and return stdout, stderr, and exit code (implements the Bash tool locally)."""
+    """Run a shell command (Bash tool). Uses ``shell=True``.
+
+    Honors ``BASH_TOOL_TIMEOUT`` (seconds, default 300). Use ``0`` or a negative
+    value after parsing to mean no timeout (only ``> 0`` applies ``timeout=``).
+    """
+    raw = os.getenv("BASH_TOOL_TIMEOUT", "300")
     try:
-        timeout_s = int(os.getenv("BASH_TOOL_TIMEOUT", "300"))
+        timeout_s = int(raw)
     except ValueError:
         timeout_s = 300
-    run_kw: dict = {
-        "shell": True,
-        "capture_output": True,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-    }
-    if timeout_s > 0:
-        run_kw["timeout"] = timeout_s
+    common = dict(
+        shell=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
     try:
-        proc = subprocess.run(command, **run_kw)
+        if timeout_s > 0:
+            proc = subprocess.run(command, timeout=timeout_s, **common)
+        else:
+            proc = subprocess.run(command, **common)
     except subprocess.TimeoutExpired:
         return f"Bash command timed out after {timeout_s} seconds."
     except OSError as e:
         return f"Bash({command!r}) failed: {e}"
     out = (proc.stdout or "").rstrip()
     err = (proc.stderr or "").rstrip()
-    lines: list[str] = []
+    parts: list[str] = []
     if out:
-        lines.append(out)
+        parts.append(out)
     if err:
-        lines.append(f"[stderr]\n{err}")
-    body = "\n".join(lines) if lines else "(no output)"
+        parts.append(f"[stderr]\n{err}")
+    body = "\n".join(parts) if parts else "(no output)"
     return f"{body}\n[exit code: {proc.returncode}]"
 
 
 def assistant_message_to_dict(message) -> dict:
-    """Serialize assistant message for the next chat.completions request."""
+    """Build a chat ``messages`` entry for an assistant turn (including tool_calls if any)."""
     d: dict = {"role": "assistant", "content": message.content}
     tool_calls = getattr(message, "tool_calls", None)
     if tool_calls:
@@ -85,56 +101,106 @@ tool_call_map: dict[str, Callable[..., str]] = {
     "bash": Bash,
 }
 
+CHAT_TOOLS: list[dict] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "Read",
+            "description": "Read and return the contents of a file",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file_path": {
+                        "type": "string",
+                        "description": "The path to the file to read",
+                    },
+                },
+                "required": ["file_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "Write",
+            "description": "Write content to a file",
+            "parameters": {
+                "type": "object",
+                "required": ["file_path", "content"],
+                "properties": {
+                    "file_path": {
+                        "type": "string",
+                        "description": "The path of the file to write to",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "The content to write to the file",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "Bash",
+            "description": "Execute a shell command",
+            "parameters": {
+                "type": "object",
+                "required": ["command"],
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "The command to execute",
+                    },
+                },
+            },
+        },
+    },
+]
+
+
+def _tool_stderr(message: str) -> str:
+    """Emit a tool/argument problem to stderr and return the same text for the API."""
+    print(message, file=sys.stderr)
+    return message
+
 
 def _invoke_tool_from_map(name: str, args: dict) -> str:
-    """Resolve ``name`` via ``tool_call_map``, bind JSON args to the target callable, return tool text."""
+    """Look up ``name`` in ``tool_call_map``, validate args, run, return tool output text."""
     fn = tool_call_map.get(name)
     if fn is None:
-        msg = f"Unknown tool: {name!r}"
-        print(msg, file=sys.stderr)
-        return msg
+        return _tool_stderr(f"Unknown tool: {name!r}")
     sig = inspect.signature(fn)
-    kwargs = {}
+    kwargs: dict[str, str] = {}
     for pname in sig.parameters:
         if pname not in args:
-            msg = f"{fn.__name__} tool call missing argument {pname!r}"
-            print(msg, file=sys.stderr)
-            return msg
+            return _tool_stderr(f"{fn.__name__} tool call missing argument {pname!r}")
         val = args[pname]
         if pname == "file_path" and not val:
-            msg = f"{fn.__name__} tool call missing or empty file_path"
-            print(msg, file=sys.stderr)
-            return msg
+            return _tool_stderr(f"{fn.__name__} tool call missing or empty file_path")
         if pname == "content":
             if val is None:
-                msg = f"{fn.__name__} tool call missing content"
-                print(msg, file=sys.stderr)
-                return msg
+                return _tool_stderr(f"{fn.__name__} tool call missing content")
             if not isinstance(val, str):
                 val = str(val)
         if pname == "command":
             if val is None:
-                msg = f"{fn.__name__} tool call missing command"
-                print(msg, file=sys.stderr)
-                return msg
+                return _tool_stderr(f"{fn.__name__} tool call missing command")
             if not isinstance(val, str):
                 val = str(val)
-            if not val.strip():
-                msg = f"{fn.__name__} tool call missing or empty command"
-                print(msg, file=sys.stderr)
-                return msg
+            if not str(val).strip():
+                return _tool_stderr(f"{fn.__name__} tool call missing or empty command")
         kwargs[pname] = val
     try:
         return fn(**kwargs)
     except OSError as e:
         path = kwargs.get("file_path", "")
-        msg = f"{fn.__name__}({path!r}) failed: {e}"
-        print(msg, file=sys.stderr)
-        return msg
+        return _tool_stderr(f"{fn.__name__}({path!r}) failed: {e}")
 
 
 def tool_result_messages(message) -> list[dict]:
-    """One tool message per tool_call; execution is driven by ``tool_call_map``."""
+    """Produce one ``role: tool`` message per tool_call using ``tool_call_map``."""
     out: list[dict] = []
     for call in getattr(message, "tool_calls", None) or []:
         fn_obj = getattr(call, "function", None)
@@ -142,95 +208,43 @@ def tool_result_messages(message) -> list[dict]:
         call_id = getattr(call, "id", None) or ""
         raw_args = getattr(fn_obj, "arguments", None) or "{}"
         try:
-            args = json.loads(raw_args)
+            parsed = json.loads(raw_args)
         except json.JSONDecodeError:
-            content = f"Invalid tool arguments JSON: {raw_args!r}"
-            print(content, file=sys.stderr)
+            content = _tool_stderr(f"Invalid tool arguments JSON: {raw_args!r}")
         else:
-            if not isinstance(args, dict):
-                content = f"Tool arguments must be a JSON object, got {type(args).__name__}"
-                print(content, file=sys.stderr)
+            if not isinstance(parsed, dict):
+                content = _tool_stderr(
+                    f"Tool arguments must be a JSON object, got {type(parsed).__name__}"
+                )
             else:
-                content = _invoke_tool_from_map(name, args)
+                content = _invoke_tool_from_map(name, parsed)
         out.append({"role": "tool", "tool_call_id": call_id, "content": content})
     return out
 
 
-def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("-p", required=True)
-    args = p.parse_args()
+def main() -> None:
+    parser = argparse.ArgumentParser(description="OpenRouter-backed agent with Read / Write / Bash tools.")
+    parser.add_argument(
+        "-p",
+        required=True,
+        metavar="PROMPT",
+        help="User message sent to the model",
+    )
+    ns = parser.parse_args()
 
     if not API_KEY:
         raise RuntimeError("OPENROUTER_API_KEY is not set")
 
+    model = os.getenv("OPENROUTER_MODEL", DEFAULT_MODEL)
     client = OpenAI(api_key=API_KEY, base_url=BASE_URL)
 
-    tools = [
-        {
-            "type": "function",
-            "function": {
-                "name": "Read",
-                "description": "Read and return the contents of a file",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "file_path": {
-                            "type": "string",
-                            "description": "The path to the file to read",
-                        }
-                    },
-                    "required": ["file_path"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "Write",
-                "description": "Write content to a file",
-                "parameters": {
-                    "type": "object",
-                    "required": ["file_path", "content"],
-                    "properties": {
-                        "file_path": {
-                            "type": "string",
-                            "description": "The path of the file to write to",
-                        },
-                        "content": {
-                            "type": "string",
-                            "description": "The content to write to the file",
-                        },
-                    },
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "Bash",
-                "description": "Execute a shell command",
-                "parameters": {
-                    "type": "object",
-                    "required": ["command"],
-                    "properties": {
-                        "command": {
-                            "type": "string",
-                            "description": "The command to execute",
-                        },
-                    },
-                },
-            },
-        },
-    ]
-
-    messages: list[dict] = [{"role": "user", "content": args.p}] # todo: 消息列表
+    messages: list[dict] = [{"role": "user", "content": ns.p}]
     message = None
     while True:
         chat = client.chat.completions.create(
-            model="anthropic/claude-haiku-4.5",
+            model=model,
             messages=messages,
-            tools=tools,
+            tools=CHAT_TOOLS,
         )
         if not chat.choices:
             raise RuntimeError("no choices in response")
