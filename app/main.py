@@ -15,30 +15,55 @@ def Read(file_path: str) -> str:
         return f.read()
 
 
-def handle_tool_calls(message) -> None:
-    """Parse tool_calls on the assistant message; for Read, load file and print contents."""
-    tool_calls = getattr(message, "tool_calls", None) or []
-    for call in tool_calls:
+def assistant_message_to_dict(message) -> dict:
+    """Serialize assistant message for the next chat.completions request."""
+    d: dict = {"role": "assistant", "content": message.content}
+    tool_calls = getattr(message, "tool_calls", None)
+    if tool_calls:
+        d["tool_calls"] = [
+            {
+                "id": tc.id,
+                "type": getattr(tc, "type", None) or "function",
+                "function": {
+                    "name": tc.function.name,
+                    "arguments": tc.function.arguments,
+                },
+            }
+            for tc in tool_calls
+        ]
+    return d
+
+
+def tool_result_messages(message) -> list[dict]:
+    """One tool message per tool_call (Read executes locally; unknown tools get an error string)."""
+    out: list[dict] = []
+    for call in getattr(message, "tool_calls", None) or []:
         fn_obj = getattr(call, "function", None)
         name = (getattr(fn_obj, "name", None) or "").casefold()
-        if name != "read":
-            continue
+        call_id = getattr(call, "id", None) or ""
         raw_args = getattr(fn_obj, "arguments", None) or "{}"
-        try:
-            args = json.loads(raw_args)
-        except json.JSONDecodeError:
-            print(f"Invalid tool arguments JSON: {raw_args!r}", file=sys.stderr)
-            continue
-        path = args.get("file_path")
-        if not path:
-            print("Read tool call missing file_path", file=sys.stderr)
-            continue
-        try:
-            content = Read(path)
-        except OSError as e:
-            print(f"Read({path!r}) failed: {e}", file=sys.stderr)
-            continue
-        print(content)
+        if name == "read":
+            try:
+                args = json.loads(raw_args)
+            except json.JSONDecodeError:
+                content = f"Invalid tool arguments JSON: {raw_args!r}"
+                print(content, file=sys.stderr)
+            else:
+                path = args.get("file_path")
+                if not path:
+                    content = "Read tool call missing file_path"
+                    print(content, file=sys.stderr)
+                else:
+                    try:
+                        content = Read(path)
+                    except OSError as e:
+                        content = f"Read({path!r}) failed: {e}"
+                        print(content, file=sys.stderr)
+        else:
+            content = f"Unknown tool: {name!r}"
+            print(content, file=sys.stderr)
+        out.append({"role": "tool", "tool_call_id": call_id, "content": content})
+    return out
 
 
 def main():
@@ -51,37 +76,44 @@ def main():
 
     client = OpenAI(api_key=API_KEY, base_url=BASE_URL)
 
-    chat = client.chat.completions.create(
-        model="anthropic/claude-haiku-4.5",
-        messages=[{"role": "user", "content": args.p}],
-        tools=[
-            {
-                "type": "function",
-                "function": {
-                    "name": "Read",
-                    "description": "Read and return the contents of a file",
-                    "parameters": {
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "Read",
+                "description": "Read and return the contents of a file",
+                "parameters": {
                     "type": "object",
                     "properties": {
                         "file_path": {
-                        "type": "string",
-                        "description": "The path to the file to read"
+                            "type": "string",
+                            "description": "The path to the file to read",
                         }
                     },
-                    "required": ["file_path"]
-                    }
-                }
+                    "required": ["file_path"],
+                },
             },
-        ],
-    )
+        },
+    ]
 
-    if not chat.choices or len(chat.choices) == 0:
-        raise RuntimeError("no choices in response")
+    messages: list[dict] = [{"role": "user", "content": args.p}] # todo: 消息列表
+    message = None
+    while True:
+        chat = client.chat.completions.create(
+            model="anthropic/claude-haiku-4.5",
+            messages=messages,
+            tools=tools,
+        )
+        if not chat.choices:
+            raise RuntimeError("no choices in response")
+        message = chat.choices[0].message
+        messages.append(assistant_message_to_dict(message))
+        if not getattr(message, "tool_calls", None):
+            break
+        messages.extend(tool_result_messages(message))
 
-    message = chat.choices[0].message
-    if message.content:
-        print(message.content)
-    handle_tool_calls(message)
+    final = (message.content or "").strip()
+    print(final)
 
 
 if __name__ == "__main__":
