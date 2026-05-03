@@ -2,6 +2,7 @@ import argparse
 import inspect
 import json
 import os
+import subprocess
 import sys
 from collections.abc import Callable
 
@@ -27,6 +28,38 @@ def Write(file_path: str, content: str) -> str:
     return f"Successfully wrote {len(content)} characters to {file_path!r}."
 
 
+def Bash(command: str) -> str:
+    """Run a shell command and return stdout, stderr, and exit code (implements the Bash tool locally)."""
+    try:
+        timeout_s = int(os.getenv("BASH_TOOL_TIMEOUT", "300"))
+    except ValueError:
+        timeout_s = 300
+    run_kw: dict = {
+        "shell": True,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if timeout_s > 0:
+        run_kw["timeout"] = timeout_s
+    try:
+        proc = subprocess.run(command, **run_kw)
+    except subprocess.TimeoutExpired:
+        return f"Bash command timed out after {timeout_s} seconds."
+    except OSError as e:
+        return f"Bash({command!r}) failed: {e}"
+    out = (proc.stdout or "").rstrip()
+    err = (proc.stderr or "").rstrip()
+    lines: list[str] = []
+    if out:
+        lines.append(out)
+    if err:
+        lines.append(f"[stderr]\n{err}")
+    body = "\n".join(lines) if lines else "(no output)"
+    return f"{body}\n[exit code: {proc.returncode}]"
+
+
 def assistant_message_to_dict(message) -> dict:
     """Serialize assistant message for the next chat.completions request."""
     d: dict = {"role": "assistant", "content": message.content}
@@ -49,6 +82,7 @@ def assistant_message_to_dict(message) -> dict:
 tool_call_map: dict[str, Callable[..., str]] = {
     "read": Read,
     "write": Write,
+    "bash": Bash,
 }
 
 
@@ -78,6 +112,17 @@ def _invoke_tool_from_map(name: str, args: dict) -> str:
                 return msg
             if not isinstance(val, str):
                 val = str(val)
+        if pname == "command":
+            if val is None:
+                msg = f"{fn.__name__} tool call missing command"
+                print(msg, file=sys.stderr)
+                return msg
+            if not isinstance(val, str):
+                val = str(val)
+            if not val.strip():
+                msg = f"{fn.__name__} tool call missing or empty command"
+                print(msg, file=sys.stderr)
+                return msg
         kwargs[pname] = val
     try:
         return fn(**kwargs)
@@ -155,6 +200,23 @@ def main():
                         "content": {
                             "type": "string",
                             "description": "The content to write to the file",
+                        },
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "Bash",
+                "description": "Execute a shell command",
+                "parameters": {
+                    "type": "object",
+                    "required": ["command"],
+                    "properties": {
+                        "command": {
+                            "type": "string",
+                            "description": "The command to execute",
                         },
                     },
                 },
