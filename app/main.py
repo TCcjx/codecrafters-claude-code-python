@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import sys
 
@@ -6,6 +7,38 @@ from openai import OpenAI
 
 API_KEY = os.getenv("OPENROUTER_API_KEY")
 BASE_URL = os.getenv("OPENROUTER_BASE_URL", default="https://openrouter.ai/api/v1")
+
+
+def Read(file_path: str) -> str:
+    """Read file contents from disk (implements the Read tool locally)."""
+    with open(file_path, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def handle_tool_calls(message) -> None:
+    """Parse tool_calls on the assistant message; for Read, load file and print contents."""
+    tool_calls = getattr(message, "tool_calls", None) or []
+    for call in tool_calls:
+        fn_obj = getattr(call, "function", None)
+        name = (getattr(fn_obj, "name", None) or "").casefold()
+        if name != "read":
+            continue
+        raw_args = getattr(fn_obj, "arguments", None) or "{}"
+        try:
+            args = json.loads(raw_args)
+        except json.JSONDecodeError:
+            print(f"Invalid tool arguments JSON: {raw_args!r}", file=sys.stderr)
+            continue
+        path = args.get("file_path")
+        if not path:
+            print("Read tool call missing file_path", file=sys.stderr)
+            continue
+        try:
+            content = Read(path)
+        except OSError as e:
+            print(f"Read({path!r}) failed: {e}", file=sys.stderr)
+            continue
+        print(content)
 
 
 def main():
@@ -38,18 +71,17 @@ def main():
                     "required": ["file_path"]
                     }
                 }
-            }
+            },
         ],
     )
 
     if not chat.choices or len(chat.choices) == 0:
         raise RuntimeError("no choices in response")
 
-    # You can use print statements as follows for debugging, they'll be visible when running tests.
-    print("Logs from your program will appear here!", file=sys.stderr)
-
-    # TODO: Uncomment the following line to pass the first stage
-    print(chat.choices[0].message.content)
+    message = chat.choices[0].message
+    if message.content:
+        print(message.content)
+    handle_tool_calls(message)
 
 
 if __name__ == "__main__":
